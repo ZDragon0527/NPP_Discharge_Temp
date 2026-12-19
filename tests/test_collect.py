@@ -169,6 +169,64 @@ class CollectTest(unittest.TestCase):
             self.assertTrue(any(r["name"] == "2220-RM006" and r["value"] == "" for r in rows))
 
 
+MAINT_HTML = ('<!DOCTYPE html><html lang="ko"><head><title>시스템 점검 안내</title></head><body>'
+              '<p>점검 일시: 2026년 12월 19일(토) 04:00 ~ 2026년 12월 19일(토) 24:00</p></body></html>')
+
+
+class MaintenanceTest(unittest.TestCase):
+    def test_parse_maintenance_html(self):
+        with self.assertRaises(collect.MaintenanceNotice) as cm:
+            collect.parse(MAINT_HTML)
+        self.assertEqual(cm.exception.start, "2026-12-19 04:00")
+        self.assertEqual(cm.exception.end, "2026-12-20 00:00")   # 24:00 은 다음 날 00:00
+
+    def test_maintenance_without_window_and_plain_html(self):
+        with self.assertRaises(collect.MaintenanceNotice) as cm:
+            collect.parse("<!DOCTYPE html><html><body>시스템 점검 중입니다</body></html>")
+        self.assertIsNone(cm.exception.start)
+        with self.assertRaises(ValueError) as cm2:
+            collect.parse("<!DOCTYPE html><html><body>오류가 발생했습니다</body></html>")
+        self.assertNotIsInstance(cm2.exception, collect.MaintenanceNotice)
+
+    def test_detect_maintenance(self):
+        n = collect.MaintenanceNotice("m", "2026-12-19 04:00", "2026-12-20 00:00")
+        info = collect.detect_maintenance({}, {"WS": "x", "KR": "x"}, {"WS": n}, None, "2026-12-19T05:00:00Z")
+        self.assertEqual(info["end_kst"], "2026-12-20 00:00")
+        self.assertEqual(info["detected_at_utc"], "2026-12-19T05:00:00Z")
+        # 이후 실행에서 감지 시각은 유지
+        info2 = collect.detect_maintenance({}, {"WS": "x"}, {"WS": n}, info, "2026-12-19T06:00:00Z")
+        self.assertEqual(info2["detected_at_utc"], "2026-12-19T05:00:00Z")
+        # 시간 초과뿐이어도 직전이 점검이면 이어감
+        self.assertEqual(collect.detect_maintenance({}, {"WS": "연결 실패"}, {}, info, "2026-12-19T07:00:00Z"), info)
+        # 점검 이력이 없으면 점검이 아님
+        self.assertIsNone(collect.detect_maintenance({}, {"WS": "연결 실패"}, {}, None, "2026-12-19T07:00:00Z"))
+        # 한 곳이라도 정상 수신하면 점검이 아님
+        self.assertIsNone(collect.detect_maintenance({"YK": []}, {"WS": "x"}, {"WS": n}, info, "2026-12-19T07:00:00Z"))
+
+    def test_expiry(self):
+        kst = collect.KST
+        info = {"detected_at_utc": "2026-12-18T19:20:00Z", "end_kst": "2026-12-20 00:00"}
+        self.assertFalse(collect.maintenance_expired(info, dt.datetime(2026, 12, 20, 0, 59, tzinfo=kst)))
+        self.assertTrue(collect.maintenance_expired(info, dt.datetime(2026, 12, 20, 1, 1, tzinfo=kst)))
+        unk = {"detected_at_utc": "2026-12-19T04:00:00Z", "end_kst": None}
+        self.assertFalse(collect.maintenance_expired(unk, dt.datetime(2026, 12, 20, 3, 0, tzinfo=dt.timezone.utc)))
+        self.assertTrue(collect.maintenance_expired(unk, dt.datetime(2026, 12, 20, 5, 0, tzinfo=dt.timezone.utc)))
+
+    def test_run_records_and_clears_maintenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = dt.datetime(2026, 12, 19, 5, 0, tzinfo=dt.timezone.utc)   # 14:00 KST
+
+            def down(key, code, secrets, **kw):
+                return MAINT_HTML
+            collect.run("K", tmp, fetcher=down, sleep=lambda s: None, now=now)
+            latest = collect.load_latest(tmp)
+            self.assertEqual(latest["maintenance"]["end_kst"], "2026-12-20 00:00")
+            self.assertEqual(latest["plants"]["WS"]["status"], "error")
+            ok = WS_XML.format(t="2026-12-19 14:00", v="1.0")
+            collect.run("K", tmp, fetcher=lambda *a, **k: ok, sleep=lambda s: None, now=now)
+            self.assertNotIn("maintenance", collect.load_latest(tmp))
+
+
 class ProbeTest(unittest.TestCase):
     """멈춘 본부의 자동 진단(원천 문제인지 캐시인지)."""
     FRESH = "2026-11-04 14:40"

@@ -45,7 +45,15 @@ jobs:
         continue-on-error: true
         env:
           DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
-        run: python3 scripts/collect.py --out data-out
+        run: |
+          # 종료코드 3 = 제공기관 시스템 점검 중(게시는 하되 실패 알림은 생략). 점검 종료 예정 1시간 뒤에도 복구되지 않으면 1 로 끝난다.
+          rc=0
+          python3 scripts/collect.py --out data-out || rc=$?
+          if [ "$rc" = 3 ]; then
+            echo "::notice::제공기관 시스템 점검 중: 실패 알림을 생략하고 마지막 수집값을 게시합니다."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Build history
         run: python3 scripts/history.py --data-dir data-out --prune-days "$KEEP_DAYS"

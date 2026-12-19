@@ -36,6 +36,9 @@ TIMEOUT = 20
 RETRIES = 3
 STALE_MINUTES = 60
 PROBE_MAX_STALE_DAYS = 7      # 이보다 오래 멈춘 본부(예: 고리 07-07)는 자동 진단하지 않는다
+MAINTENANCE_GRACE_MINUTES = 60        # 점검 종료 예정 후 이 시간이 지나도 복구되지 않으면 다시 실패로 알린다
+MAINTENANCE_UNKNOWN_END_HOURS = 24   # 종료 시각을 모르면 감지 후 이 시간까지만 점검으로 본다
+EXIT_MAINTENANCE = 3
 PROBE_REUSE_MINUTES = 60      # 같은 상태의 진단 결과는 이 시간 동안 재사용한다(호출 절약)
 KST = dt.timezone(dt.timedelta(hours=9))
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -92,8 +95,51 @@ def describe_body(text):
     return f"title={head!r} 본문={body[:300]!r}"
 
 
+class MaintenanceNotice(ValueError):
+    """XML 대신 제공기관의 시스템 점검 안내 HTML 이 온 경우. start/end 는 'YYYY-MM-DD HH:MM'(KST) 또는 None."""
+
+    def __init__(self, message, start=None, end=None):
+        super().__init__(message)
+        self.start = start
+        self.end = end
+
+
+_DATE = r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일(?:\s*\([^)]*\))?\s*(\d{1,2}):(\d{2})"
+WINDOW_RE = re.compile(_DATE + r"\s*[~∼～-]\s*" + _DATE)
+
+
+def _kst_text(y, mo, d, hh, mm):
+    """24:00 은 다음 날 00:00 으로 바꿔 'YYYY-MM-DD HH:MM' 문자열을 만든다."""
+    t = dt.datetime(int(y), int(mo), int(d)) + dt.timedelta(hours=int(hh), minutes=int(mm))
+    return t.strftime("%Y-%m-%d %H:%M")
+
+
+def parse_maintenance(text):
+    """HTML 이 점검 안내면 MaintenanceNotice 를, 아니면 None 을 반환한다."""
+    head = text.lstrip()[:200].lower()
+    if not (head.startswith("<!doctype html") or head.startswith("<html")):
+        return None
+    desc = describe_body(text)
+    body = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+    body = " ".join(re.sub(r"<[^>]+>", " ", body).split())
+    if "점검" not in body:
+        return None
+    start = end = None
+    m = WINDOW_RE.search(body)
+    if m:
+        g = m.groups()
+        try:
+            start, end = _kst_text(*g[0:5]), _kst_text(*g[5:10])
+        except ValueError:
+            start = end = None
+    return MaintenanceNotice(f"제공기관 시스템 점검 안내 {desc}", start, end)
+
+
 def parse(text):
     """XML → item dict 리스트. 정상 코드가 아니거나 item이 없으면 ValueError."""
+    notice = parse_maintenance(text)
+    if notice is not None:
+        raise notice
     try:
         root = ET.fromstring(text)
     except ET.ParseError as e:
@@ -246,7 +292,7 @@ def append_rows(out, plant, items, collected_utc, kst_today):
     return added
 
 
-def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUTES, probes=None):
+def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUTES, probes=None, maintenance=None):
     os.makedirs(out, exist_ok=True)
     path = os.path.join(out, "latest.json")
     latest = {"plants": {}}
@@ -269,9 +315,49 @@ def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUT
         # 이전에 받은 값(items)은 보존하되, 호출 실패 상태임을 표시한다.
         entry["error"] = err
         entry["status"] = "error"
+    # 점검 중이면 안내를 남기고, 한 곳이라도 정상 수신하면 지운다(화면이 안내 배너를 띄운다).
+    if maintenance:
+        latest["maintenance"] = maintenance
+    else:
+        latest.pop("maintenance", None)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(latest, f, ensure_ascii=False, indent=2)
         f.write("\n")
+
+
+def detect_maintenance(results, errors, notices, prior, collected_utc):
+    """제공기관 점검 상태를 판정한다. 한 곳이라도 정상 수신했으면 점검이 아니다(None).
+    - 전부 실패이고 점검 안내가 한 번이라도 왔으면 점검 중(안내 문구의 일시를 기록)
+    - 전부 연결 실패(점검 중 일부 요청은 응답 없이 끊김)뿐이고 직전에 점검 중이었으면 그 상태를 이어간다
+    detected_at_utc 는 점검 감지가 처음 된 시각을 유지한다."""
+    if results or not errors:
+        return None
+    if notices:
+        n = next(iter(notices.values()))
+        info = {"detected_at_utc": collected_utc, "start_kst": n.start, "end_kst": n.end,
+                "message": "제공기관 시스템 점검"}
+        if prior and prior.get("detected_at_utc"):
+            info["detected_at_utc"] = prior["detected_at_utc"]
+        return info
+    return prior or None
+
+
+def maintenance_expired(info, now):
+    """점검 종료 예정 시각 + MAINTENANCE_GRACE_MINUTES 를 넘기면(종료 시각을 모르면 감지 후 24시간) True.
+    이때부터는 다시 실패로 알린다(점검이 끝났는데도 복구되지 않은 것)."""
+    if not info:
+        return False
+    if info.get("end_kst"):
+        try:
+            end = dt.datetime.strptime(info["end_kst"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+            return now > end + dt.timedelta(minutes=MAINTENANCE_GRACE_MINUTES)
+        except ValueError:
+            pass
+    try:
+        at = dt.datetime.strptime(info["detected_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except (KeyError, ValueError):
+        return True
+    return now > at + dt.timedelta(hours=MAINTENANCE_UNKNOWN_END_HOURS)
 
 
 def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=STALE_MINUTES, probe_fetcher=None):
@@ -282,13 +368,16 @@ def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=S
     now = now or dt.datetime.now(dt.timezone.utc)
     collected_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     kst_today = now.astimezone(KST).strftime("%Y-%m-%d")
-    results, errors, total_new, probes = {}, {}, 0, {}
-    prior_plants = load_latest(out).get("plants", {})
+    results, errors, total_new, probes, notices = {}, {}, 0, {}, {}
+    prior_latest = load_latest(out)
+    prior_plants = prior_latest.get("plants", {})
     for code, name in PLANTS.items():
         try:
             items = classify(parse(fetcher(key, code, secrets)), now, stale_minutes)
         except (RuntimeError, ValueError) as e:
             errors[code] = scrub(str(e), secrets)
+            if isinstance(e, MaintenanceNotice):
+                notices[code] = e
             print(f"[{name}({code})] 호출 실패: {errors[code]}")
         else:
             fresh = [i for i in items if not i["stale"]]
@@ -318,7 +407,8 @@ def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=S
                            ", ".join(f"{k}={v or '실패'}" for k, v in pv["variants"].items())
                     print(("::warning::" if pv["verdict"] == "cache" else "") + line)
         sleep(1)
-    update_latest(out, results, errors, collected_utc, stale_minutes, probes)
+    maintenance = detect_maintenance(results, errors, notices, prior_latest.get("maintenance"), collected_utc)
+    update_latest(out, results, errors, collected_utc, stale_minutes, probes, maintenance)
     return total_new, errors
 
 
@@ -337,7 +427,17 @@ def main(argv=None):
 
     total_new, errors = run(key, args.out, stale_minutes=args.stale_minutes, probe_fetcher=probe_fetch)
     print(f"완료: 신규 {total_new}행, 호출 실패 본부 {len(errors)}곳")
-    return 1 if errors else 0
+    if not errors:
+        return 0
+    info = load_latest(args.out).get("maintenance")
+    now = dt.datetime.now(dt.timezone.utc)
+    if info and not maintenance_expired(info, now):
+        window = f"{info.get('start_kst') or '?'} ~ {info.get('end_kst') or '종료 시각 미상'} (KST)"
+        print(f"::notice::제공기관 시스템 점검 중으로 판단해 실패 알림을 생략한다. 점검 일시: {window}")
+        return EXIT_MAINTENANCE
+    if info:
+        print("::error::점검 종료 예정 시각이 지났는데도 호출이 복구되지 않았다.")
+    return 1
 
 
 if __name__ == "__main__":

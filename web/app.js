@@ -339,7 +339,16 @@
         '네트워크 연결이 불안정해 이 기기에 저장된 값을 표시하고 있습니다. 연결을 확인한 뒤 새로고침해 주세요. ' +
         '시각이 오래된 값은 "수신 중단"으로 표시됩니다.'));
     }
-    if (state.latest && !state.fromCache) {
+    var maint = state.latest && !state.fromCache ? state.latest.maintenance : null;
+    if (maint) {
+      var win = maint.start_kst && maint.end_kst
+        ? ' 점검 일시: ' + maint.start_kst.replace(/-/g, '.') + ' ~ ' + maint.end_kst.replace(/-/g, '.') + ' (KST).'
+        : '';
+      area.appendChild(h('div', { class: 'notice warn' },
+        '데이터 제공기관의 시스템 점검으로 실시간 측정 데이터 제공이 일시 중단되었습니다.' + win +
+        ' 표시된 값은 점검 전 마지막으로 수집된 값이며, 시각이 오래된 값은 "수신 중단"으로 표시됩니다. 점검이 끝나면 자동으로 갱신됩니다.'));
+    }
+    if (state.latest && !state.fromCache && !maint) {
       var c = L.collectorStatus(state.latest, now);
       if (c.delayed) {
         area.appendChild(h('div', { class: 'notice warn' }, c.known
