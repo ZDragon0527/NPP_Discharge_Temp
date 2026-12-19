@@ -54,6 +54,16 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(items[0], {"expl": "취수구-수온", "name": "2200-RM001",
                                     "time": "2026-11-04 14:40", "value": "19.3"})
 
+    def test_parse_reports_gateway_error(self):
+        xml = ("<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICE ERROR</errMsg>"
+               "<returnAuthMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</returnAuthMsg>"
+               "<returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>")
+        with self.assertRaises(ValueError) as cm:
+            collect.parse(xml)
+        msg = str(cm.exception)
+        self.assertIn("SERVICE_KEY_IS_NOT_REGISTERED_ERROR", msg)
+        self.assertIn("returnReasonCode=30", msg)
+
     def test_parse_rejects_empty_and_error_codes(self):
         with self.assertRaises(ValueError):
             collect.parse(EMPTY_XML)

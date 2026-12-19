@@ -91,6 +91,12 @@ def parse(text):
     code = (root.findtext("header/resultCode") or "").strip()
     msg = (root.findtext("header/resultMsg") or "").strip()
     if code != "00":
+        if not code:
+            # 공공데이터포털 게이트웨이 오류(인증키 만료·미등록, 호출 한도 초과 등)는 header 가 아니라
+            # cmmMsgHeader 로 온다. 원인을 알 수 있게 그 내용을 오류 문구에 담는다.
+            gw = {t: (root.findtext(f".//{t}") or "").strip() for t in ("errMsg", "returnAuthMsg", "returnReasonCode")}
+            if any(gw.values()):
+                raise ValueError("게이트웨이 오류 " + " ".join(f"{k}={v}" for k, v in gw.items() if v))
         raise ValueError(f"resultCode={code or '-'} resultMsg={msg or '-'}")
     items = [{t: (it.findtext(t) or "").strip() for t in ITEM_TAGS}
              for it in root.findall("body/items/item")]
