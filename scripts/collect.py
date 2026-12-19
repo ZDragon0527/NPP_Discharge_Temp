@@ -82,6 +82,16 @@ def fetch_xml(key, plant, secrets, sleep=time.sleep, extra=None, headers=None, r
     raise RuntimeError(last)
 
 
+def describe_body(text):
+    """형식이 이상한 응답(예: HTML 안내·차단 페이지)을 사람이 알아볼 수 있게 요약한다: <title> + 본문 글자 앞부분."""
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    body = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+    body = re.sub(r"<[^>]+>", " ", body)
+    body = " ".join(body.split())
+    head = " ".join(title.group(1).split()) if title else "-"
+    return f"title={head!r} 본문={body[:300]!r}"
+
+
 def parse(text):
     """XML → item dict 리스트. 정상 코드가 아니거나 item이 없으면 ValueError."""
     try:
@@ -97,8 +107,7 @@ def parse(text):
             gw = {t: (root.findtext(f".//{t}") or "").strip() for t in ("errMsg", "returnAuthMsg", "returnReasonCode")}
             if any(gw.values()):
                 raise ValueError("게이트웨이 오류 " + " ".join(f"{k}={v}" for k, v in gw.items() if v))
-            snippet = " ".join(text.split())[:200]
-            raise ValueError(f"resultCode=- 응답 형식 이상: {snippet}")
+            raise ValueError(f"resultCode=- 응답 형식 이상: {describe_body(text)}")
         raise ValueError(f"resultCode={code or '-'} resultMsg={msg or '-'}")
     items = [{t: (it.findtext(t) or "").strip() for t in ITEM_TAGS}
              for it in root.findall("body/items/item")]
