@@ -97,6 +97,8 @@ def parse(text):
             gw = {t: (root.findtext(f".//{t}") or "").strip() for t in ("errMsg", "returnAuthMsg", "returnReasonCode")}
             if any(gw.values()):
                 raise ValueError("게이트웨이 오류 " + " ".join(f"{k}={v}" for k, v in gw.items() if v))
+            snippet = " ".join(text.split())[:200]
+            raise ValueError(f"resultCode=- 응답 형식 이상: {snippet}")
         raise ValueError(f"resultCode={code or '-'} resultMsg={msg or '-'}")
     items = [{t: (it.findtext(t) or "").strip() for t in ITEM_TAGS}
              for it in root.findall("body/items/item")]
