@@ -1,0 +1,166 @@
+{
+  "plants": {
+    "WS": {
+      "name": "월성",
+      "fetched_at_utc": "2026-12-26T13:10:21Z",
+      "error": null,
+      "status": "ok",
+      "items": [
+        {
+          "expl": "취수구-수온",
+          "name": "2200-RM001",
+          "time": "2026-12-26 22:00",
+          "value": "14.9",
+          "age_minutes": 10,
+          "stale": false
+        },
+        {
+          "expl": "취수구-염분",
+          "name": "2200-RM002",
+          "time": "2026-12-26 22:00",
+          "value": "32.0",
+          "age_minutes": 10,
+          "stale": false
+        },
+        {
+          "expl": "배수구-수온",
+          "name": "2220-RM005",
+          "time": "2026-12-26 22:00",
+          "value": "22.3",
+          "age_minutes": 10,
+          "stale": false
+        },
+        {
+          "expl": "배수구-염분",
+          "name": "2220-RM006",
+          "time": "2026-12-26 22:00",
+          "value": "32.5",
+          "age_minutes": 10,
+          "stale": false
+        }
+      ]
+    },
+    "KR": {
+      "name": "고리",
+      "fetched_at_utc": "2026-12-26T13:10:21Z",
+      "error": null,
+      "status": "stale",
+      "items": [
+        {
+          "expl": "취수구-수온",
+          "name": "2100-RM001",
+          "time": "2026-07-07 10:19",
+          "value": "0",
+          "age_minutes": 248391,
+          "stale": true
+        },
+        {
+          "expl": "취수구-염분",
+          "name": "2100-RM002",
+          "time": "2026-07-07 10:19",
+          "value": "0",
+          "age_minutes": 248391,
+          "stale": true
+        },
+        {
+          "expl": "배수구-수온",
+          "name": "2100-RM005",
+          "time": "2026-07-07 10:19",
+          "value": "0",
+          "age_minutes": 248391,
+          "stale": true
+        },
+        {
+          "expl": "배수구-염분",
+          "name": "2100-RM006",
+          "time": "2026-07-07 10:19",
+          "value": "0",
+          "age_minutes": 248391,
+          "stale": true
+        }
+      ]
+    },
+    "YK": {
+      "name": "한빛",
+      "fetched_at_utc": "2026-12-26T13:10:21Z",
+      "error": null,
+      "status": "ok",
+      "items": [
+        {
+          "expl": "취수구-수온",
+          "name": "2300-RM001",
+          "time": "2026-12-26 22:00",
+          "value": "7.1",
+          "age_minutes": 10,
+          "stale": false
+        },
+        {
+          "expl": "취수구-염분",
+          "name": "2300-RM002",
+          "time": "2026-12-26 22:00",
+          "value": "32.2",
+          "age_minutes": 10,
+          "stale": false
+        },
+        {
+          "expl": "배수구-수온",
+          "name": "2300-RM005",
+          "time": "2026-12-26 21:55",
+          "value": "13.9",
+          "age_minutes": 15,
+          "stale": false
+        },
+        {
+          "expl": "배수구-염분",
+          "name": "2300-RM006",
+          "time": "2026-12-26 21:55",
+          "value": "32.2",
+          "age_minutes": 15,
+          "stale": false
+        }
+      ]
+    },
+    "UJ": {
+      "name": "한울",
+      "fetched_at_utc": "2026-12-26T13:10:21Z",
+      "error": null,
+      "status": "ok",
+      "items": [
+        {
+          "expl": "취수구-수온",
+          "name": "2400-RM001",
+          "time": "2026-12-26 22:09",
+          "value": "14.2",
+          "age_minutes": 1,
+          "stale": false
+        },
+        {
+          "expl": "취수구-염분",
+          "name": "2400-RM002",
+          "time": "2026-12-26 22:08",
+          "value": "33.0",
+          "age_minutes": 2,
+          "stale": false
+        },
+        {
+          "expl": "배수구-수온",
+          "name": "2400-RM005",
+          "time": "2026-12-26 22:09",
+          "value": "21.9",
+          "age_minutes": 1,
+          "stale": false
+        },
+        {
+          "expl": "배수구-염분",
+          "name": "2400-RM006",
+          "time": "2026-12-26 22:08",
+          "value": "32.4",
+          "age_minutes": 2,
+          "stale": false
+        }
+      ]
+    }
+  },
+  "updated_at_utc": "2026-12-26T13:10:21Z",
+  "stale_after_minutes": 60
+}
