@@ -7,6 +7,8 @@ name: Collect
 # - data 브랜치는 매번 커밋 1개로 덮어쓴다(force push). 누적 이력은 파일(data/*.csv)로 남기므로 사라지지 않는다.
 #   덮어쓰기 전에 CSV 행 수가 줄지 않았는지 검사하고, 어긋나면 게시하지 않는다.
 # - schedule 은 지연·누락이 잦아 cron-job.org 가 workflow_dispatch API 를 호출하는 것이 주 실행 경로다.
+# - GitHub Actions 일부 Azure 러너 IP 에서 공공데이터포털 연결이 타임아웃되는 현상이 있어,
+#   실패 시 새 러너(다른 IP)에서 최대 3차까지 재시도하고, 연속 실패가 ALERT_AFTER_FAILURES 회 이상일 때만 알림을 보낸다.
 on:
   schedule:
     - cron: "*/10 * * * *"
@@ -21,65 +23,62 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  KEEP_DAYS: "120"   # 이보다 오래된 일별 CSV 는 정리한다
+  KEEP_DAYS: "120"           # 이보다 오래된 일별 CSV 는 정리한다
+  ALERT_AFTER_FAILURES: "3"  # 이 횟수만큼 연속 회차 실패해야 워크플로 실패 알림 발송
 
 jobs:
-  collect:
+  collect-1:
+    name: 수집 (1차)
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 4
+    outputs:
+      retry: ${{ steps.attempt.outputs.retry }}
     steps:
       - uses: actions/checkout@v5
+      - id: attempt
+        uses: ./.github/actions/collect-attempt
+        with:
+          attempt: "1"
+          final: "false"
+          keep-days: ${{ env.KEEP_DAYS }}
+          alert-after: ${{ env.ALERT_AFTER_FAILURES }}
+          service-key: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
+          gh-token: ${{ github.token }}
 
-      # 이전 data 브랜치의 파일만 내려받는다(이력 없이 파일 트리만).
-      - name: Fetch previous data
-        run: |
-          mkdir data-out
-          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
-            git fetch --depth=1 origin data
-            git archive FETCH_HEAD | tar -x -C data-out
-          fi
-          python3 scripts/check_data_dir.py snapshot --data-dir data-out --out prev-counts.json
+  collect-2:
+    name: 수집 재시도 (2차, 새 서버)
+    needs: collect-1
+    if: needs.collect-1.outputs.retry == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      retry: ${{ steps.attempt.outputs.retry }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: attempt
+        uses: ./.github/actions/collect-attempt
+        with:
+          attempt: "2"
+          final: "false"
+          keep-days: ${{ env.KEEP_DAYS }}
+          alert-after: ${{ env.ALERT_AFTER_FAILURES }}
+          service-key: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
+          gh-token: ${{ github.token }}
 
-      - name: Collect
-        id: collect
-        continue-on-error: true
-        env:
-          DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
-        run: |
-          # 종료코드 3 = 제공기관 시스템 점검 중(게시는 하되 실패 알림은 생략). 점검 종료 예정 1시간 뒤에도 복구되지 않으면 1 로 끝난다.
-          rc=0
-          python3 scripts/collect.py --out data-out || rc=$?
-          if [ "$rc" = 3 ]; then
-            echo "::notice::제공기관 시스템 점검 중: 실패 알림을 생략하고 마지막 수집값을 게시합니다."
-            exit 0
-          fi
-          exit "$rc"
-
-      - name: Build history
-        run: python3 scripts/history.py --data-dir data-out --prune-days "$KEEP_DAYS"
-
-      # 덮어쓰기 전 안전 검사: latest·history 가 올바른지, 보존 기간 안의 CSV 가 줄지 않았는지.
-      - name: Verify before publish
-        run: python3 scripts/check_data_dir.py verify --data-dir data-out --prev prev-counts.json --keep-days "$KEEP_DAYS"
-
-      - name: Publish data branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd data-out
-          git init -q -b data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -q -m "data: $(date -u +'%Y-%m-%d %H:%M') UTC"
-          for i in 1 2 3; do
-            git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data && exit 0
-            sleep 3
-          done
-          echo "::error::data 브랜치 게시 실패"
-          exit 1
-
-      # 일부 본부 수집이 실패해도 성공분은 위에서 게시한다. 실패는 여기서 워크플로 실패로 표시해 알림을 받는다.
-      - name: Fail if collection failed
-        if: steps.collect.outcome == 'failure'
-        run: exit 1
+  collect-3:
+    name: 수집 재시도 (3차·마지막, 새 서버)
+    needs: [collect-1, collect-2]
+    if: needs.collect-2.outputs.retry == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v5
+      - id: attempt
+        uses: ./.github/actions/collect-attempt
+        with:
+          attempt: "3"
+          final: "true"
+          keep-days: ${{ env.KEEP_DAYS }}
+          alert-after: ${{ env.ALERT_AFTER_FAILURES }}
+          service-key: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
+          gh-token: ${{ github.token }}
