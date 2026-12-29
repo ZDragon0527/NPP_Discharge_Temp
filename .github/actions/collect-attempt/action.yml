@@ -3,7 +3,7 @@ description: 단일 러너에서 온배수 데이터를 1회 수집하고, 성�
 
 inputs:
   attempt:
-    description: 시도 번호(로그 표시용, 예: 1, 2, 3)
+    description: "시도 번호(로그 표시용, 예: 1, 2, 3)"
     required: true
   final:
     description: 최종 시도 여부 ("true" 또는 "false")
