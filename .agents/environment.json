@@ -1,0 +1,9 @@
+{
+  "install": "python3 --version && node --version && python3 scripts/build_site.py --out site",
+  "terminals": [
+    {
+      "name": "Preview Server",
+      "command": "python3 -m http.server 8000 --directory site"
+    }
+  ]
+}
