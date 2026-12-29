@@ -32,13 +32,15 @@ BASE = "https://apis.data.go.kr/B552041/inoutwater/getinoutwater"
 PLANTS = {"WS": "월성", "KR": "고리", "YK": "한빛", "UJ": "한울"}
 FIELDS = ["collected_at_utc", "plant", "time_kst", "name", "expl", "value"]
 ITEM_TAGS = ("expl", "name", "time", "value")
-TIMEOUT = 20
-RETRIES = 3
+TIMEOUT = 15
+RETRIES = 2
 STALE_MINUTES = 60
 PROBE_MAX_STALE_DAYS = 7      # 이보다 오래 멈춘 본부(예: 고리 07-07)는 자동 진단하지 않는다
 MAINTENANCE_GRACE_MINUTES = 60        # 점검 종료 예정 후 이 시간이 지나도 복구되지 않으면 다시 실패로 알린다
 MAINTENANCE_UNKNOWN_END_HOURS = 24   # 종료 시각을 모르면 감지 후 이 시간까지만 점검으로 본다
 EXIT_MAINTENANCE = 3
+EXIT_DEFERRED = 4             # 연속 실패 횟수가 알림 기준 미만(일시 오류로 판단해 실패 알림 보류)
+DEFAULT_ALERT_AFTER = 1       # 기본은 1회 실패 시 즉시 알림(워크플로 최종 시도에서는 --alert-after 3 사용)
 PROBE_REUSE_MINUTES = 60      # 같은 상태의 진단 결과는 이 시간 동안 재사용한다(호출 절약)
 KST = dt.timezone(dt.timedelta(hours=9))
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
@@ -59,8 +61,12 @@ def scrub(text, secrets):
     return text
 
 
+class ConnectionFailure(RuntimeError):
+    """네트워크 연결 실패·타임아웃(HTTP 응답 자체를 받지 못한 경우). 막힌 러너 조기 판정에 쓴다."""
+
+
 def fetch_xml(key, plant, secrets, sleep=time.sleep, extra=None, headers=None, retries=None):
-    """본부 하나를 조회해 XML 텍스트를 반환. 재시도 후에도 실패하면 RuntimeError.
+    """본부 하나를 조회해 XML 텍스트를 반환. 재시도 후에도 실패하면 RuntimeError(연결 실패는 ConnectionFailure).
     extra/headers/retries 는 자동 진단 전용(기본 파라미터 덮어쓰기·추가, 요청 헤더, 재시도 횟수)."""
     params = [("serviceKey", key), ("genName", plant), ("pageNo", "1"), ("numOfRows", "10")]
     for k, v in (extra or {}).items():
@@ -71,18 +77,21 @@ def fetch_xml(key, plant, secrets, sleep=time.sleep, extra=None, headers=None, r
     req = urllib.request.Request(url, headers=req_headers)
     attempts = retries or RETRIES
     last = ""
+    is_conn = False
     for attempt in range(1, attempts + 1):
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 return resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
+            is_conn = False
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
             last = scrub(f"연결 실패: {getattr(e, 'reason', e)}", secrets)
+            is_conn = True
         print(f"  [{plant}] 시도 {attempt}/{attempts} 실패: {last}")
         if attempt < attempts:
             sleep(5 * attempt)
-    raise RuntimeError(last)
+    raise (ConnectionFailure if is_conn else RuntimeError)(last)
 
 
 def describe_body(text):
@@ -292,7 +301,8 @@ def append_rows(out, plant, items, collected_utc, kst_today):
     return added
 
 
-def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUTES, probes=None, maintenance=None):
+def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUTES, probes=None, maintenance=None,
+                  consecutive_failures=0):
     os.makedirs(out, exist_ok=True)
     path = os.path.join(out, "latest.json")
     latest = {"plants": {}}
@@ -320,6 +330,10 @@ def update_latest(out, results, errors, collected_utc, stale_minutes=STALE_MINUT
         latest["maintenance"] = maintenance
     else:
         latest.pop("maintenance", None)
+    if consecutive_failures > 0:
+        latest["consecutive_failures"] = consecutive_failures
+    else:
+        latest.pop("consecutive_failures", None)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(latest, f, ensure_ascii=False, indent=2)
         f.write("\n")
@@ -371,7 +385,8 @@ def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=S
     results, errors, total_new, probes, notices = {}, {}, 0, {}, {}
     prior_latest = load_latest(out)
     prior_plants = prior_latest.get("plants", {})
-    for code, name in PLANTS.items():
+    plant_items = list(PLANTS.items())
+    for idx, (code, name) in enumerate(plant_items):
         try:
             items = classify(parse(fetcher(key, code, secrets)), now, stale_minutes)
         except (RuntimeError, ValueError) as e:
@@ -379,6 +394,11 @@ def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=S
             if isinstance(e, MaintenanceNotice):
                 notices[code] = e
             print(f"[{name}({code})] 호출 실패: {errors[code]}")
+            if isinstance(e, ConnectionFailure) and not results and idx == 0:
+                print(f"::warning::{name}({code}) 연결 실패로 이 러너에서는 API 도달이 어렵다고 판단해 나머지 본부 조회를 생략한다.")
+                for rest_code, _ in plant_items[idx + 1:]:
+                    errors[rest_code] = f"조기 종료({code} 연결 실패): {errors[code]}"
+                break
         else:
             fresh = [i for i in items if not i["stale"]]
             added = append_rows(out, code, fresh, collected_utc, kst_today)
@@ -408,7 +428,12 @@ def run(key, out, fetcher=fetch_xml, sleep=time.sleep, now=None, stale_minutes=S
                     print(("::warning::" if pv["verdict"] == "cache" else "") + line)
         sleep(1)
     maintenance = detect_maintenance(results, errors, notices, prior_latest.get("maintenance"), collected_utc)
-    update_latest(out, results, errors, collected_utc, stale_minutes, probes, maintenance)
+    if not errors or (maintenance and not maintenance_expired(maintenance, now)):
+        consecutive_failures = 0
+    else:
+        consecutive_failures = int(prior_latest.get("consecutive_failures") or 0) + 1
+    update_latest(out, results, errors, collected_utc, stale_minutes, probes, maintenance,
+                  consecutive_failures=consecutive_failures)
     return total_new, errors
 
 
@@ -417,6 +442,8 @@ def main(argv=None):
     ap.add_argument("--out", default="data-out", help="결과 저장 디렉터리")
     ap.add_argument("--stale-minutes", type=int, default=STALE_MINUTES,
                     help="이 시간(분)보다 오래된 항목은 이력에 저장하지 않고 stale 로 표시")
+    ap.add_argument("--alert-after", type=int, default=DEFAULT_ALERT_AFTER,
+                    help="연속 실패 횟수가 이 값 이상일 때만 종료코드 1 반환 (미만이면 종료코드 4로 알림 보류)")
     args = ap.parse_args(argv)
     key = os.environ.get("DATA_GO_KR_SERVICE_KEY", "").strip()
     if not key:
@@ -429,7 +456,8 @@ def main(argv=None):
     print(f"완료: 신규 {total_new}행, 호출 실패 본부 {len(errors)}곳")
     if not errors:
         return 0
-    info = load_latest(args.out).get("maintenance")
+    latest = load_latest(args.out)
+    info = latest.get("maintenance")
     now = dt.datetime.now(dt.timezone.utc)
     if info and not maintenance_expired(info, now):
         window = f"{info.get('start_kst') or '?'} ~ {info.get('end_kst') or '종료 시각 미상'} (KST)"
@@ -437,6 +465,12 @@ def main(argv=None):
         return EXIT_MAINTENANCE
     if info:
         print("::error::점검 종료 예정 시각이 지났는데도 호출이 복구되지 않았다.")
+    streak = int(latest.get("consecutive_failures") or 1)
+    if args.alert_after > 1 and streak < args.alert_after:
+        print(f"::warning::연속 수집 실패 {streak}/{args.alert_after}회: 일시 오류로 판단해 실패 알림을 보류한다.")
+        return EXIT_DEFERRED
+    if args.alert_after > 1:
+        print(f"::error::연속 수집 실패 {streak}회(알림 기준 {args.alert_after}회 이상): 실패 알림을 발생시킨다.")
     return 1
 
 

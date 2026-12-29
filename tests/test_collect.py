@@ -369,5 +369,109 @@ class ProbeTest(unittest.TestCase):
             self.assertNotIn("probe", self.latest(out)["plants"]["UJ"])
 
 
+class FailFastAndAlertTest(unittest.TestCase):
+    """막힌 러너 조기 종료(fail-fast)와 연속 실패 알림 기준(--alert-after) 검증."""
+
+    def test_fail_fast_skips_remaining_plants_on_first_connection_failure(self):
+        calls = []
+
+        def blocked_runner(key, plant, secrets):
+            calls.append(plant)
+            raise collect.ConnectionFailure("연결 실패: timed out")
+
+        with tempfile.TemporaryDirectory() as out:
+            collect.run("TESTKEY+a/b==", out, fetcher=fetcher_factory(), sleep=lambda s: None, now=NOW)
+            new, errors = collect.run("TESTKEY+a/b==", out, fetcher=blocked_runner, sleep=lambda s: None, now=NOW)
+            self.assertEqual(calls, ["WS"])
+            self.assertEqual(new, 0)
+            self.assertEqual(set(errors.keys()), set(collect.PLANTS.keys()))
+            self.assertIn("조기 종료", errors["KR"])
+            latest = collect.load_latest(out)
+            self.assertEqual(latest["consecutive_failures"], 1)
+            self.assertEqual(len(latest["plants"]["KR"]["items"]), 4)  # 이전 값 보존
+
+    def test_no_fail_fast_on_http_error_or_later_plant_connection_failure(self):
+        calls = []
+
+        def http_err_first(key, plant, secrets):
+            calls.append(plant)
+            if plant == "WS":
+                raise RuntimeError("HTTP 500")
+            return WS_XML.format(t="2026-11-04 14:40", v="31.4")
+
+        with tempfile.TemporaryDirectory() as out:
+            new, errors = collect.run("TESTKEY+a/b==", out, fetcher=http_err_first, sleep=lambda s: None, now=NOW)
+            self.assertEqual(calls, ["WS", "KR", "YK", "UJ"])
+            self.assertEqual(list(errors.keys()), ["WS"])
+            self.assertEqual(new, 12)
+
+        calls.clear()
+
+        def conn_err_second(key, plant, secrets):
+            calls.append(plant)
+            if plant == "KR":
+                raise collect.ConnectionFailure("연결 실패: timed out")
+            return WS_XML.format(t="2026-11-04 14:40", v="31.4")
+
+        with tempfile.TemporaryDirectory() as out:
+            new, errors = collect.run("TESTKEY+a/b==", out, fetcher=conn_err_second, sleep=lambda s: None, now=NOW)
+            self.assertEqual(calls, ["WS", "KR", "YK", "UJ"])
+            self.assertEqual(list(errors.keys()), ["KR"])
+            self.assertEqual(new, 12)
+
+    def test_fetch_xml_distinguishes_connection_and_http_errors(self):
+        import urllib.error
+        from unittest import mock
+
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(collect.ConnectionFailure):
+                collect.fetch_xml("K", "WS", [], sleep=lambda s: None, retries=2)
+
+        http_err = urllib.error.HTTPError("https://example.com", 502, "Bad Gateway", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=http_err):
+            with self.assertRaises(RuntimeError) as cm:
+                collect.fetch_xml("K", "WS", [], sleep=lambda s: None, retries=2)
+            self.assertNotIsInstance(cm.exception, collect.ConnectionFailure)
+
+    def test_consecutive_failures_increment_and_reset_on_success_or_maintenance(self):
+        with tempfile.TemporaryDirectory() as out:
+            # 1차 실패 → 1
+            collect.run("K", out, fetcher=fetcher_factory(broken=("WS",)), sleep=lambda s: None, now=NOW)
+            self.assertEqual(collect.load_latest(out)["consecutive_failures"], 1)
+            # 2차 실패 → 2
+            collect.run("K", out, fetcher=fetcher_factory(broken=("WS",)), sleep=lambda s: None, now=NOW)
+            self.assertEqual(collect.load_latest(out)["consecutive_failures"], 2)
+            # 정상 복구 → 키 제거
+            collect.run("K", out, fetcher=fetcher_factory(), sleep=lambda s: None, now=NOW)
+            self.assertNotIn("consecutive_failures", collect.load_latest(out))
+            # 점검 중에는 연속 실패를 쌓지 않는다
+            now_maint = dt.datetime(2026, 12, 19, 5, 0, tzinfo=dt.timezone.utc)
+            collect.run("K", out, fetcher=lambda *a, **k: MAINT_HTML, sleep=lambda s: None, now=now_maint)
+            self.assertNotIn("consecutive_failures", collect.load_latest(out))
+
+    def test_main_alert_after_defers_until_threshold_reached(self):
+        from unittest import mock
+
+        real_run = collect.run
+
+        def fail_run(key, out, **kw):
+            return real_run(key, out, fetcher=fetcher_factory(broken=("WS",)), sleep=lambda s: None, now=NOW)
+
+        def ok_run(key, out, **kw):
+            return real_run(key, out, fetcher=fetcher_factory(), sleep=lambda s: None, now=NOW)
+
+        with tempfile.TemporaryDirectory() as out, mock.patch.dict(os.environ, {"DATA_GO_KR_SERVICE_KEY": "K"}):
+            with mock.patch.object(collect, "run", side_effect=fail_run):
+                self.assertEqual(collect.main(["--out", out, "--alert-after", "3"]), collect.EXIT_DEFERRED)
+                self.assertEqual(collect.main(["--out", out, "--alert-after", "3"]), collect.EXIT_DEFERRED)
+                self.assertEqual(collect.main(["--out", out, "--alert-after", "3"]), 1)
+            with mock.patch.object(collect, "run", side_effect=ok_run):
+                self.assertEqual(collect.main(["--out", out, "--alert-after", "3"]), 0)
+            self.assertNotIn("consecutive_failures", collect.load_latest(out))
+            # 기본값(--alert-after 1)은 첫 실패에 즉시 1 반환
+            with mock.patch.object(collect, "run", side_effect=fail_run):
+                self.assertEqual(collect.main(["--out", out]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

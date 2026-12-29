@@ -1,0 +1,125 @@
+name: Collect Attempt
+description: 단일 러너에서 온배수 데이터를 1회 수집하고, 성공 또는 최종 시도일 때만 data 브랜치에 게시한다.
+
+inputs:
+  attempt:
+    description: 시도 번호(로그 표시용, 예: 1, 2, 3)
+    required: true
+  final:
+    description: 최종 시도 여부 ("true" 또는 "false")
+    required: true
+  keep-days:
+    description: 일별 CSV 보존 기간(일)
+    required: true
+  alert-after:
+    description: 최종 시도에서 실패 알림을 발생시킬 연속 실패 횟수 기준
+    required: true
+  service-key:
+    description: 공공데이터포털 인증키
+    required: true
+  gh-token:
+    description: data 브랜치 푸시용 GitHub 토큰
+    required: true
+
+outputs:
+  retry:
+    description: 다음 새 러너에서 재시도가 필요한지 여부 ("true" 또는 "false")
+    value: ${{ steps.collect.outputs.retry }}
+
+runs:
+  using: composite
+  steps:
+    # 이전 data 브랜치의 파일만 내려받는다(이력 없이 파일 트리만).
+    - name: Fetch previous data
+      shell: bash
+      run: |
+        mkdir -p data-out
+        if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+          git fetch --depth=1 origin data
+          git archive FETCH_HEAD | tar -x -C data-out
+        fi
+        python3 scripts/check_data_dir.py snapshot --data-dir data-out --out prev-counts.json
+
+    - name: Collect
+      id: collect
+      shell: bash
+      env:
+        DATA_GO_KR_SERVICE_KEY: ${{ inputs.service-key }}
+        ATTEMPT: ${{ inputs.attempt }}
+        IS_FINAL: ${{ inputs.final }}
+        ALERT_AFTER: ${{ inputs.alert-after }}
+      run: |
+        # 종료코드:
+        #   0 = 정상 수집
+        #   3 = 제공기관 시스템 점검 중(게시는 하되 실패 알림·재시도 생략)
+        #   4 = 최종 시도 실패이나 연속 실패 횟수가 알림 기준 미만(게시는 하되 실패 알림 보류)
+        #   1 = 실패(비최종 시도면 새 러너 재시도, 최종 시도면 게시 후 워크플로 실패)
+        alert_arg=1
+        if [ "$IS_FINAL" = "true" ]; then
+          alert_arg="$ALERT_AFTER"
+        fi
+        rc=0
+        python3 scripts/collect.py --out data-out --alert-after "$alert_arg" || rc=$?
+        if [ "$rc" = 0 ]; then
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "retry=false" >> "$GITHUB_OUTPUT"
+          echo "fail=false" >> "$GITHUB_OUTPUT"
+        elif [ "$rc" = 3 ]; then
+          echo "::notice::제공기관 시스템 점검 중: 실패 알림을 생략하고 마지막 수집값을 게시합니다."
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "retry=false" >> "$GITHUB_OUTPUT"
+          echo "fail=false" >> "$GITHUB_OUTPUT"
+        elif [ "$rc" = 4 ]; then
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "retry=false" >> "$GITHUB_OUTPUT"
+          echo "fail=false" >> "$GITHUB_OUTPUT"
+        elif [ "$IS_FINAL" = "true" ]; then
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "retry=false" >> "$GITHUB_OUTPUT"
+          echo "fail=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::${ATTEMPT}차 수집 실패(종료코드 ${rc}): 새 러너(다른 IP)에서 재시도합니다."
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+          echo "fail=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Build history
+      if: steps.collect.outputs.publish == 'true'
+      shell: bash
+      env:
+        KEEP_DAYS: ${{ inputs.keep-days }}
+      run: python3 scripts/history.py --data-dir data-out --prune-days "$KEEP_DAYS"
+
+    # 덮어쓰기 전 안전 검사: latest·history 가 올바른지, 보존 기간 안의 CSV 가 줄지 않았는지.
+    - name: Verify before publish
+      if: steps.collect.outputs.publish == 'true'
+      shell: bash
+      env:
+        KEEP_DAYS: ${{ inputs.keep-days }}
+      run: python3 scripts/check_data_dir.py verify --data-dir data-out --prev prev-counts.json --keep-days "$KEEP_DAYS"
+
+    - name: Publish data branch
+      if: steps.collect.outputs.publish == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+      run: |
+        cd data-out
+        git init -q -b data
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add -A
+        git commit -q -m "data: $(date -u +'%Y-%m-%d %H:%M') UTC"
+        for i in 1 2 3; do
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" data && exit 0
+          sleep 3
+        done
+        echo "::error::data 브랜치 게시 실패"
+        exit 1
+
+    # 최종 시도에서도 수집이 실패하고 연속 실패 횟수가 알림 기준 이상이면 여기서 워크플로 실패로 표시한다.
+    - name: Fail if collection failed
+      if: steps.collect.outputs.fail == 'true'
+      shell: bash
+      run: exit 1
